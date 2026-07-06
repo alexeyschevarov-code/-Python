@@ -1,12 +1,26 @@
 import json
+import os
 import random
+import sys
 from datetime import datetime
 from pathlib import Path
 
-# === ChatGR v0.1.5 ===
+# Автотесты (ввод через pipe) не пишут в chat_history — только живой разговор
+TEST_MODE = (
+    os.environ.get("CHATGR_TEST", "").lower() in ("1", "true", "yes")
+    or not sys.stdin.isatty()
+)
+
+# === ChatGR v0.2.0 ===
+# Улучшения + защита от попугаев (повтор одной фразы)
 
 HISTORY_FILE = Path(__file__).parent / "chat_history.json"
 HISTORY_TXT = Path(__file__).parent / "chat_history.txt"
+
+PARROT_LIMIT = 3          # сколько одинаковых фраз подряд — срабатывает защита
+RECENT_USER_MSGS = []     # последние фразы за сессию
+LAST_BOT_ANSWERS = {}     # topic/mood -> последний ответ (не повторять)
+parrot_blocks = 0         # сколько раз сработала защита
 
 MONTHS_RU = (
     "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -30,7 +44,7 @@ responses = {
     ],
     "имя": [
         "Меня зовут ChatGR — бот, который ты сам прокачиваешь. Приятно познакомиться! А тебя как?",
-        "Я ChatGR, версия 0.1.5. Живу в Python и люблю хорошие разговоры. А как тебя зовут?",
+        "Я ChatGR, версия 0.2.0. Живу в Python и люблю хорошие разговоры. А как тебя зовут?",
     ],
     "возраст": [
         "Я создан в 2026 году, так что мне меньше года — я ещё совсем молодой бот! А тебе сколько лет, если не секрет?",
@@ -263,7 +277,7 @@ topic_roots = [
     ("драма", ["драм"]),
     ("спорт", ["спорт"]),
     ("животные", ["животн", "питомец", "кошк", "собак"]),
-    ("технологии", ["технолог", "гаджет", "робот"]),
+    ("технологии", ["технолог", "гаджет", "робот", "телефон", "смартфон"]),
     ("история", ["истор"]),
     ("еда", ["ед", "кухн", "пицц", "блюд"]),
     ("путешествия", ["путешеств", "поездк"]),
@@ -286,6 +300,38 @@ topic_roots = [
     ("шутки", ["шутк", "анекдот", "смешн"]),
     ("футбол", ["футбол", "футбольн"]),
 ]
+
+# Длинные фразы — понимаем целиком, не только отдельные слова
+PHRASE_TO_TOPIC = [
+    ("как дела", "дела"), ("как твои дела", "дела"), ("что нового", "дела"),
+    ("расскажи про войну", "война"), ("про вторую мировую", "вв2"),
+    ("люблю играть", "игра"), ("люблю игры", "игра"),
+    ("расскажи про космос", "космос"), ("про космос", "космос"),
+    ("расскажи про историю", "история"), ("люблю животных", "животные"),
+    ("люблю спорт", "спорт"), ("про технологии", "технологии"),
+    ("люблю музыку", "музыка"), ("люблю читать", "книга"),
+    ("смотрю фильм", "фильм"), ("смотрю сериал", "сериалы"),
+    ("люблю рисовать", "рисование"), ("люблю футбол", "футбол"),
+]
+
+PARROT_REPLIES = [
+    "Эй, ты уже писал это! Я не попугай — давай новую тему. Напиши «помощь».",
+    "Третий раз одно и то же — может, попробуешь что-то другое?",
+    "Зациклились! Смени фразу — я умею говорить на кучу тем.",
+    "Хватит повторять — расскажи что-нибудь новое, мне интересно!",
+]
+
+TOPIC_GROUPS = {
+    "Общение": ["привет", "дела", "спасибо", "друзья", "семья", "шутки"],
+    "Школа и жизнь": ["школа", "хобби", "выходные", "сон"],
+    "Развлечения": ["игра", "майнкрафт", "фильм", "сериалы", "музыка", "книга", "ютуб", "мемы"],
+    "Жанры": ["ужасы", "фантастика", "боевик", "комедия", "драма"],
+    "Природа и сезоны": ["погода", "природа", "лето", "зима", "весна", "осень"],
+    "Наука и техника": ["космос", "наука", "технологии", "компьютер", "код"],
+    "История и война": ["история", "война", "вв2", "ww2", "танк", "самолёт"],
+    "Другое": ["спорт", "футбол", "животные", "еда", "путешествия", "машины",
+              "рисование", "возраст"],
+}
 
 mood_responses = {
     "плохо": [
@@ -339,14 +385,15 @@ def normalize_entry(item, fallback_date=""):
 
 def load_history():
     """Загружает имя, статистику и историю из файла."""
-    global name, mood_responses_count, history
-    if not HISTORY_FILE.exists():
+    global name, mood_responses_count, history, parrot_blocks
+    if TEST_MODE or not HISTORY_FILE.exists():
         return
     try:
         with open(HISTORY_FILE, encoding="utf-8") as f:
             data = json.load(f)
         name = data.get("name")
         mood_responses_count = data.get("mood_responses_count", 0)
+        parrot_blocks = data.get("parrot_blocks", 0)
         fallback = (data.get("last_chat") or "")[:10]
         history = [normalize_entry(item, fallback) for item in data.get("history", [])]
     except (json.JSONDecodeError, OSError):
@@ -355,6 +402,8 @@ def load_history():
 
 def save_txt_log():
     """Красивый текстовый журнал — можно открыть в блокноте."""
+    if TEST_MODE:
+        return
     lines = [
         "=" * 50,
         "  ChatGR — журнал разговора",
@@ -383,8 +432,11 @@ def save_txt_log():
 
 def save_history():
     """Сохраняет JSON и текстовый журнал."""
+    if TEST_MODE:
+        return
     data = {
-        "version": "0.1.5",
+        "version": "0.2.0",
+        "parrot_blocks": parrot_blocks,
         "name": name,
         "total_messages": len(history),
         "mood_responses_count": mood_responses_count,
@@ -409,10 +461,35 @@ def add_message(user_text, bot_text):
     })
 
 
+def pick_response(key, pool):
+    """Выбирает ответ, стараясь не повторять предыдущий (бот не попугай)."""
+    options = pool[key]
+    last = LAST_BOT_ANSWERS.get(key)
+    available = [o for o in options if o != last] or options
+    choice = random.choice(available)
+    LAST_BOT_ANSWERS[key] = choice
+    return choice
+
+
+def is_parrot(user_input):
+    """Пользователь повторяет одну и ту же фразу слишком часто."""
+    if not user_input or user_input in ("пока", "выход", "статистика", "история", "помощь"):
+        return False
+    recent = RECENT_USER_MSGS[-PARROT_LIMIT:]
+    if len(recent) >= PARROT_LIMIT and all(m == user_input for m in recent):
+        return True
+    return False
+
+
+def track_user_message(user_input):
+    RECENT_USER_MSGS.append(user_input)
+    if len(RECENT_USER_MSGS) > 10:
+        RECENT_USER_MSGS.pop(0)
+
+
 def bot_reply(text, user_text="", use_name=False):
     """Печатает ответ бота и сохраняет в историю."""
-    # Имя добавляем только когда явно нужно — не дублируем в прощании и статистике
-    if use_name and name and name.lower() not in text.lower() and random.random() < 0.3:
+    if use_name and name and name.lower() not in text.lower() and random.random() < 0.25:
         text = f"{name}, {text[0].lower()}{text[1:]}" if text else text
     print("Бот:", text)
     if user_text:
@@ -433,6 +510,9 @@ def find_topic(user_input, words):
     )
     if ("сколько" in words and "лет" in words) or any(h in user_input for h in age_hints):
         return "возраст"
+    for phrase, topic in sorted(PHRASE_TO_TOPIC, key=lambda x: len(x[0]), reverse=True):
+        if phrase in user_input:
+            return topic
     for topic, roots in topic_roots:
         for root in roots:
             if words_match_root(words, root):
@@ -448,20 +528,26 @@ def find_mood(words):
 
 
 def build_help_text():
-    """Список всех тем и команд для «помощь»."""
-    topics = sorted(set(TOPIC_NAMES.get(k, k) for k, _ in topic_roots))
-    topic_lines = ", ".join(topics)
-    return (
-        f"Я ChatGR v0.1.5 — могу говорить на {len(topics)} тем:\n"
-        f"{topic_lines}\n\n"
-        "Команды:\n"
-        "  статистика — цифры разговора\n"
-        "  история — последние 10 сообщений\n"
-        "  помощь — этот список\n"
-        "  сброс имени — забыть имя\n"
-        "  пока / выход — закончить\n\n"
-        "Полный журнал в файле chat_history.txt"
-    )
+    """Список всех тем по группам и команд."""
+    lines = [f"Я ChatGR v0.2.0 — вот все темы по разделам:", ""]
+    total = 0
+    for group, keys in TOPIC_GROUPS.items():
+        names = [TOPIC_NAMES.get(k, k) for k in keys]
+        total += len(names)
+        lines.append(f"  {group}: {', '.join(names)}")
+    lines += [
+        "",
+        "Команды:",
+        "  статистика — цифры разговора",
+        "  история — последние 10 сообщений",
+        "  помощь — этот список",
+        "  сброс имени — забыть имя",
+        "  очистить историю — начать журнал заново",
+        "  пока / выход — закончить",
+        "",
+        f"Всего тем: {total}. Журнал: chat_history.txt",
+    ]
+    return "\n".join(lines)
 
 
 def show_recent_history(user_input="история"):
@@ -485,11 +571,12 @@ def show_recent_history(user_input="история"):
 
 # === СТАРТ ===
 load_history()
-save_txt_log()
+if not TEST_MODE:
+    save_txt_log()
 
-print("=== ChatGR v0.1.5 ===")
+print("=== ChatGR v0.2.0 ===")
 print("Напиши 'пока' или 'выход', чтобы закончить")
-print("Команды: статистика | история | помощь | сброс имени\n")
+print("Команды: статистика | история | помощь | сброс имени | очистить историю\n")
 
 if name:
     print(f"Бот: С возвращением, {name}! Рад тебя снова видеть.\n")
@@ -498,9 +585,15 @@ while True:
     user_input = input("Ты: ").lower().strip()
     session_messages += 1
     words = user_input.split()
+    track_user_message(user_input)
 
     if not user_input:
         bot_reply("Ты ничего не написал. Напиши что-нибудь — я слушаю!", user_input)
+        continue
+
+    if is_parrot(user_input):
+        parrot_blocks += 1
+        bot_reply(random.choice(PARROT_REPLIES), user_input)
         continue
 
     if "пока" in user_input or "выход" in user_input:
@@ -514,9 +607,17 @@ while True:
             f"За эту сессию: {session_messages} сообщений.\n"
             f"Всего в истории: {total}.\n"
             f"Ответов на настроение: {mood_responses_count}.\n"
+            f"Защита от попугаев сработала: {parrot_blocks} раз.\n"
             f"{'Тебя зовут ' + name if name else 'Имя пока не знаю.'}",
             user_input,
         )
+        continue
+
+    if user_input in ("очистить историю", "сброс истории", "удалить историю"):
+        history.clear()
+        RECENT_USER_MSGS.clear()
+        LAST_BOT_ANSWERS.clear()
+        bot_reply("История очищена! Начинаем разговор с чистого листа.", user_input)
         continue
 
     if user_input in ("история", "моя история", "покажи историю"):
@@ -546,7 +647,7 @@ while True:
         if name:
             bot_reply(f"Я ChatGR. А тебя я знаю — тебя зовут {name}!", user_input)
         else:
-            bot_reply(random.choice(responses["имя"]), user_input)
+            bot_reply(pick_response("имя", responses), user_input)
         continue
 
     if name and any(p in user_input for p in ("как меня зовут", "моё имя", "мое имя", "помнишь меня")):
@@ -557,14 +658,14 @@ while True:
 
     mood = find_mood(words)
     if mood:
-        bot_reply(random.choice(mood_responses[mood]), user_input)
+        bot_reply(pick_response(mood, mood_responses), user_input)
         mood_responses_count += 1
         found = True
 
     if not found:
         topic = find_topic(user_input, words)
         if topic:
-            bot_reply(random.choice(responses[topic]), user_input, use_name=True)
+            bot_reply(pick_response(topic, responses), user_input, use_name=True)
             found = True
 
     if not found:
